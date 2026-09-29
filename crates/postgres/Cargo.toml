@@ -24,24 +24,32 @@ fallible-iterator = "0.3"
 futures = { workspace = true }
 geo-types = "0.7"
 logos = "0.16"
-native-tls = "0.2"
+native-tls = { version = "0.2", optional = true }
 pem = "4.0"
-postgres-native-tls = "0.5.0"
+postgres-native-tls = { version = "0.5.0", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
 rust_decimal = { workspace = true, features = ["db-postgres"] }
 sea-query = { workspace = true, features = ["backend-postgres", "postgres-array", "with-rust_decimal", "with-bigdecimal", "with-time", "with-chrono"] }
 secrecy = { workspace = true }
 serde_json = { workspace = true }
 snafu = { workspace = true }
 tokio = { workspace = true, features = ["macros", "fs"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, optional = true }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1", "with-serde_json-1", "with-geo-types-0_7"] }
 tracing = { workspace = true }
 uuid = { version = "1.18" }
 
 [features]
-default = ["federation"]
+default = ["federation", "native-tls"]
 federation = ["dep:datafusion-federation", "datafusion-table-providers-common/federation"]
+# The TLS connections are made with. With both, rustls is used; with neither, only
+# `sslmode=disable` and `sslmode=prefer` connect, and in plain text.
+native-tls = ["dep:native-tls", "dep:postgres-native-tls"]
+rustls = ["dep:rustls", "dep:rustls-native-certs", "dep:tokio-postgres-rustls"]
 
 [dev-dependencies]
+rcgen = { workspace = true }
 geozero = { version = "0.15.1", features = ["with-wkb"] }
 
 [package.metadata.docs.rs]

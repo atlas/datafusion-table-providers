@@ -22,7 +22,7 @@ datafusion-table-providers-mongodb = { workspace = true, optional = true }
 datafusion-table-providers-mssql = { workspace = true, optional = true }
 datafusion-table-providers-mysql = { workspace = true, optional = true }
 datafusion-table-providers-odbc = { workspace = true, optional = true }
-datafusion-table-providers-postgres = { workspace = true, optional = true }
+datafusion-table-providers-postgres = { workspace = true, optional = true, features = ["federation"] }
 datafusion-table-providers-sqlite = { workspace = true, optional = true }
 datafusion-table-providers-oracle = { workspace = true, optional = true }
 
@@ -66,6 +66,7 @@ rstest = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 test-log = { version = "0.2", features = ["trace"] }
 tokio = { workspace = true, features = ["macros", "fs", "rt-multi-thread"] }
@@ -75,7 +76,7 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [features]
-default = []
+default = ["postgres-native-tls"]
 
 adbc = ["dep:datafusion-table-providers-adbc"]
 cassandra = ["dep:datafusion-table-providers-cassandra"]
@@ -87,6 +88,10 @@ mssql = ["dep:datafusion-table-providers-mssql"]
 mysql = ["dep:datafusion-table-providers-mysql"]
 odbc = ["dep:datafusion-table-providers-odbc"]
 postgres = ["dep:datafusion-table-providers-postgres"]
+# The TLS `postgres` connects with; see the postgres crate. Only the default feature
+# brings native-tls, so `default-features = false` with `postgres-rustls` is free of OpenSSL.
+postgres-native-tls = ["datafusion-table-providers-postgres?/native-tls"]
+postgres-rustls = ["datafusion-table-providers-postgres?/rustls"]
 sqlite = ["dep:datafusion-table-providers-sqlite"]
 oracle = ["dep:datafusion-table-providers-oracle"]
 

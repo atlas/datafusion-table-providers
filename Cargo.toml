@@ -64,7 +64,7 @@ datafusion-table-providers-mongodb = { version = "0.16.0", path = "crates/mongod
 datafusion-table-providers-mssql = { version = "0.16.0", path = "crates/mssql" }
 datafusion-table-providers-mysql = { version = "0.16.0", path = "crates/mysql" }
 datafusion-table-providers-sqlite = { version = "0.16.0", path = "crates/sqlite" }
-datafusion-table-providers-postgres = { version = "0.16.0", path = "crates/postgres" }
+datafusion-table-providers-postgres = { version = "0.16.0", path = "crates/postgres", default-features = false }
 datafusion-table-providers-duckdb = { version = "0.16.0", path = "crates/duckdb" }
 datafusion-table-providers-adbc = { version = "0.16.0", path = "crates/adbc" }
 datafusion-table-providers-oracle = { version = "0.16.0", path = "crates/oracle" }
@@ -76,6 +76,7 @@ oracle = { version = "0.6", features = ["chrono"] }
 num-bigint = { version = "0.4" }
 r2d2 = { version = "0.8"}
 rand = { version = "0.10" }
+rcgen = { version = "0.14" }
 reqwest = { version = "0.13" }
 rstest = { version = "0.29" }
 rust_decimal = {version = "1.38"}
