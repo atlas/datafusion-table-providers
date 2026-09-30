@@ -607,9 +607,8 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
 
         let first_chunk = first_chunk?;
         let schema = first_chunk.schema();
-        let output_stream = stream::once(async { Ok(first_chunk) }).chain(stream.map(|batch| {
-            batch.map_err(|e| DataFusionError::Execution(format!("Failed to fetch batch: {e}")))
-        }));
+        let output_stream = stream::once(async { Ok(first_chunk) })
+            .chain(stream.map(|batch| batch.map_err(|e| DataFusionError::External(Box::new(e)))));
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
