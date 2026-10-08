@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 mod common;
+mod copy;
 mod schema;
 #[cfg(any(feature = "postgres-native-tls", feature = "postgres-rustls"))]
 mod tls;
@@ -178,6 +179,15 @@ async fn run_arrow_postgres_roundtrip(arrow_result: (RecordBatch, SchemaRef), ta
         &format!("{table_name}_types"),
     )
     .await;
+}
+
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn test_postgres_copy_writes() {
+    let port = postgres_port().await;
+    copy::test_postgres_copy_writes_composites_arrays_and_jsonb(port).await;
+    copy::test_postgres_copy_resolves_conflicts(port).await;
+    copy::test_postgres_copy_falls_back_to_insert(port).await;
 }
 
 #[rstest]
