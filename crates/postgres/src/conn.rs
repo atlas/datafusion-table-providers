@@ -41,7 +41,8 @@ use futures::stream::{self, FusedStream};
 use futures::{Stream, StreamExt};
 
 use snafu::prelude::*;
-use tokio_postgres::Row;
+use tokio_postgres::types::Type;
+use tokio_postgres::{Row, RowStream};
 
 use datafusion_table_providers_common::sql::db_connection_pool::dbconnection::AsyncDbConnection;
 use datafusion_table_providers_common::sql::db_connection_pool::dbconnection::DbConnection;
@@ -578,48 +579,58 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
             .await
             .inspect_err(|_| guard.finish())
             .context(QuerySnafu)?;
-
-        // chunk the stream into groups of rows
-        let mut stream = Box::pin(streamable.fuse().chunks(4_000));
-        let mut stream = stream::poll_fn(move |cx| {
-            let chunk = stream.as_mut().poll_next(cx);
-            // The final partial chunk may already have consumed PostgreSQL's EOF.
-            if stream.is_terminated() {
-                guard.finish();
-            }
-            chunk
-        })
-        .map(move |rows| {
-            let rows = rows
-                .into_iter()
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .context(QuerySnafu)?;
-            let rec = rows_to_arrow(rows.as_slice(), &projected_schema).context(ConversionSnafu)?;
-            Ok::<_, PostgresError>(rec)
-        });
-
-        let Some(first_chunk) = stream.next().await else {
-            return Ok(Box::pin(RecordBatchStreamAdapter::new(
-                Arc::new(Schema::empty()),
-                stream::empty(),
-            )));
-        };
-
-        let first_chunk = first_chunk?;
-        let schema = first_chunk.schema();
-        let output_stream = stream::once(async { Ok(first_chunk) })
-            .chain(stream.map(|batch| batch.map_err(|e| DataFusionError::External(Box::new(e)))));
-
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            output_stream,
-        )))
+        arrow_batches(streamable, guard, projected_schema).await
     }
 
     async fn execute(&self, sql: &str, params: &[&'a (dyn ToSql + Sync)]) -> Result<u64> {
         ensure!(!self.conn.is_retired(), ConnectionRetiredSnafu);
         Ok(self.conn.execute(sql, params).await?)
     }
+}
+
+/// `rows` as Arrow batches of up to 4,000 rows, typed from `projected_schema` or else from
+/// the rows' columns. `guard` holds the connection until the rows reach their end, and cancels
+/// the query if they are dropped before it.
+async fn arrow_batches(
+    rows: RowStream,
+    mut guard: QueryGuard,
+    projected_schema: Option<SchemaRef>,
+) -> Result<SendableRecordBatchStream> {
+    // chunk the stream into groups of rows
+    let mut stream = Box::pin(rows.fuse().chunks(4_000));
+    let mut stream = stream::poll_fn(move |cx| {
+        let chunk = stream.as_mut().poll_next(cx);
+        // The final partial chunk may already have consumed PostgreSQL's EOF.
+        if stream.is_terminated() {
+            guard.finish();
+        }
+        chunk
+    })
+    .map(move |rows| {
+        let rows = rows
+            .into_iter()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context(QuerySnafu)?;
+        let rec = rows_to_arrow(rows.as_slice(), &projected_schema).context(ConversionSnafu)?;
+        Ok::<_, PostgresError>(rec)
+    });
+
+    let Some(first_chunk) = stream.next().await else {
+        return Ok(Box::pin(RecordBatchStreamAdapter::new(
+            Arc::new(Schema::empty()),
+            stream::empty(),
+        )));
+    };
+
+    let first_chunk = first_chunk?;
+    let schema = first_chunk.schema();
+    let output_stream = stream::once(async { Ok(first_chunk) })
+        .chain(stream.map(|batch| batch.map_err(|e| DataFusionError::External(Box::new(e)))));
+
+    Ok(Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        output_stream,
+    )))
 }
 
 /// Holds the pooled connection until the row stream reaches EOF or is dropped.
@@ -640,6 +651,28 @@ impl Drop for QueryGuard {
 }
 
 impl PostgresConnection {
+    /// Runs `sql` with each parameter sent as the type it is paired with, so the server
+    /// infers none: an `i64` can be compared with an `int4` column, and a parameter the
+    /// statement never uses can be bound as a typed `NULL`. Otherwise as
+    /// [`query_arrow`](AsyncDbConnection::query_arrow) without a projected schema: the
+    /// batches are typed from the statement's columns, an empty result has an empty
+    /// schema, and dropping the stream before its end cancels the query.
+    pub async fn query_typed_arrow(
+        &self,
+        sql: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<SendableRecordBatchStream> {
+        ensure!(!self.conn.is_retired(), ConnectionRetiredSnafu);
+        let mut guard = QueryGuard(Some(Arc::clone(&self.conn)));
+        let rows = self
+            .conn
+            .query_typed_raw(sql, params.iter().map(|(value, ty)| (*value, ty.clone())))
+            .await
+            .inspect_err(|_| guard.finish())
+            .context(QuerySnafu)?;
+        arrow_batches(rows, guard, None).await
+    }
+
     /// The client of this connection, for the statements that need exclusive access to it, like
     /// transactions.
     ///
