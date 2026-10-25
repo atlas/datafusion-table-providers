@@ -637,8 +637,12 @@ async fn arrow_batches(
 struct QueryGuard(Option<Arc<PostgresPooledConnection>>);
 
 impl QueryGuard {
+    /// Releases the connection once its statement is done, ending the transaction a
+    /// [`SnapshotPool`](crate::pool::SnapshotPool) began on it.
     fn finish(&mut self) {
-        self.0 = None;
+        if let Some(conn) = self.0.take() {
+            crate::pool::end_transaction(conn);
+        }
     }
 }
 

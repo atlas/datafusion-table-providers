@@ -2326,3 +2326,99 @@ async fn test_postgres_query_typed_arrow() {
         "a typed query dropped before its end is cancelled, and its connection is not reused"
     );
 }
+
+/// Connections of a pool reading an exported snapshot see the database as it was when the
+/// snapshot was exported, and each one's transaction ends once its query's results do.
+#[test_log::test(tokio::test)]
+async fn test_postgres_reading_an_exported_snapshot() {
+    let port = postgres_port().await;
+    let pool = Arc::new(
+        common::get_postgres_connection_pool(port)
+            .await
+            .expect("Postgres connection pool should be created"),
+    );
+    let admin = pool
+        .connect_direct()
+        .await
+        .expect("Connection should be established");
+    admin
+        .conn
+        .batch_execute(
+            "DROP TABLE IF EXISTS snapshot_rows;
+            CREATE TABLE snapshot_rows (id int);
+            INSERT INTO snapshot_rows VALUES (1);",
+        )
+        .await
+        .expect("Snapshot fixtures should be created");
+
+    let snapshot = Arc::new(
+        pool.export_snapshot()
+            .await
+            .expect("a snapshot should be exported"),
+    );
+    admin
+        .conn
+        .batch_execute("INSERT INTO snapshot_rows VALUES (2);")
+        .await
+        .expect("a row should be added after the export");
+
+    let reading: Arc<DynPostgresConnectionPool> = Arc::new(pool.reading(Arc::clone(&snapshot)));
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+    for _ in 0..2 {
+        let batches: Vec<RecordBatch> = futures::TryStreamExt::try_collect(
+            get_stream(
+                Arc::clone(&reading),
+                "SELECT id FROM snapshot_rows ORDER BY id".to_string(),
+                Arc::clone(&schema),
+            )
+            .await
+            .expect("a query in the snapshot should start"),
+        )
+        .await
+        .expect("its rows should be readable");
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("`id` is int4")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, [1], "the row added after the export is not seen");
+    }
+
+    drop(reading);
+    drop(snapshot);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let open: i64 = admin
+            .conn
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE state LIKE 'idle in transaction%' AND pid <> pg_backend_pid() \
+                 AND (query LIKE '%snapshot_rows%' OR query LIKE '%pg_export_snapshot%')",
+                &[],
+            )
+            .await
+            .expect("pg_stat_activity should be readable")
+            .get(0);
+        if open == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a transaction is left open after its results ended"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    admin
+        .conn
+        .batch_execute("DROP TABLE snapshot_rows;")
+        .await
+        .expect("Snapshot fixtures should be dropped");
+}
