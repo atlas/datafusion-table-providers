@@ -2,6 +2,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
+use std::task::{ready, Poll};
 
 use crate::arrow_sql_gen::nested;
 use crate::arrow_sql_gen::rows_to_arrow;
@@ -37,7 +38,7 @@ use datafusion::common::TableReference;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use futures::stream::{self, FusedStream};
+use futures::stream;
 use futures::{Stream, StreamExt};
 
 use snafu::prelude::*;
@@ -588,29 +589,59 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
     }
 }
 
-/// `rows` as Arrow batches of up to 4,000 rows, typed from `projected_schema` or else from
-/// the rows' columns. `guard` holds the connection until the rows reach their end, and cancels
-/// the query if they are dropped before it.
+/// The most rows a batch holds.
+const BATCH_ROWS: usize = 4_000;
+/// How many bytes of rows, as the server sent them, end a batch before it holds
+/// [`BATCH_ROWS`]: a batch holds at most this and one more row, however large the rows are.
+const BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// `rows` in groups of at most [`BATCH_ROWS`], each ending with the row that takes it to
+/// [`BATCH_BYTES`], a row's size being `bytes`. `ended` is called once, when `rows` reach their
+/// end, before the last group is given.
+fn grouped<T, E>(
+    rows: impl Stream<Item = std::result::Result<T, E>>,
+    bytes: impl Fn(&T) -> usize,
+    ended: impl FnOnce(),
+) -> impl Stream<Item = std::result::Result<Vec<T>, E>> {
+    let mut rows = Box::pin(rows.fuse());
+    let (mut group, mut held, mut ended) = (Vec::new(), 0, Some(ended));
+    stream::poll_fn(move |cx| loop {
+        match ready!(rows.as_mut().poll_next(cx)) {
+            Some(Ok(row)) => {
+                held += bytes(&row);
+                group.push(row);
+                if group.len() < BATCH_ROWS && held < BATCH_BYTES {
+                    continue;
+                }
+                held = 0;
+                return Poll::Ready(Some(Ok(std::mem::take(&mut group))));
+            }
+            Some(Err(error)) => {
+                group.clear();
+                return Poll::Ready(Some(Err(error)));
+            }
+            None => {
+                if let Some(ended) = ended.take() {
+                    ended();
+                }
+                let last = std::mem::take(&mut group);
+                return Poll::Ready((!last.is_empty()).then_some(Ok(last)));
+            }
+        }
+    })
+}
+
+/// `rows` as Arrow batches, each of one of their [`grouped`] groups, typed from
+/// `projected_schema` or else from the rows' columns. `guard` holds the connection until the
+/// rows reach their end, and cancels the query if they are dropped before it.
 async fn arrow_batches(
     rows: RowStream,
     mut guard: QueryGuard,
     projected_schema: Option<SchemaRef>,
 ) -> Result<SendableRecordBatchStream> {
-    // chunk the stream into groups of rows
-    let mut stream = Box::pin(rows.fuse().chunks(4_000));
-    let mut stream = stream::poll_fn(move |cx| {
-        let chunk = stream.as_mut().poll_next(cx);
-        // The final partial chunk may already have consumed PostgreSQL's EOF.
-        if stream.is_terminated() {
-            guard.finish();
-        }
-        chunk
-    })
-    .map(move |rows| {
-        let rows = rows
-            .into_iter()
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context(QuerySnafu)?;
+    let groups = grouped(rows, Row::raw_size_bytes, move || guard.finish());
+    let mut stream = groups.map(move |rows| {
+        let rows = rows.context(QuerySnafu)?;
         let rec = rows_to_arrow(rows.as_slice(), &projected_schema).context(ConversionSnafu)?;
         Ok::<_, PostgresError>(rec)
     });
@@ -994,5 +1025,42 @@ impl PostgresConnection {
             })?;
 
         Ok(rec.schema())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::executor::block_on;
+
+    fn groups(rows: Vec<std::result::Result<usize, &'static str>>) -> (Vec<usize>, usize) {
+        let ended = std::cell::Cell::new(0);
+        let groups = grouped(
+            stream::iter(rows),
+            |bytes| *bytes,
+            || {
+                ended.set(ended.get() + 1);
+            },
+        );
+        let sizes = block_on(
+            groups
+                .map(|group| group.map_or(0, |rows| rows.len()))
+                .collect(),
+        );
+        (sizes, ended.get())
+    }
+
+    #[test]
+    fn a_batch_ends_at_its_rows_or_its_bytes() {
+        assert_eq!(groups(vec![]), (vec![], 1));
+        assert_eq!(
+            groups(vec![Ok(1); BATCH_ROWS + 1]),
+            (vec![BATCH_ROWS, 1], 1)
+        );
+        assert_eq!(groups(vec![Ok(BATCH_BYTES / 4); 9]), (vec![4, 4, 1], 1));
+        // A row no batch has room for is a batch of its own.
+        assert_eq!(groups(vec![Ok(2 * BATCH_BYTES); 2]), (vec![1, 1], 1));
+        // Rows before a failure are never given as if they were all.
+        assert_eq!(groups(vec![Ok(1), Err("failed")]), (vec![0], 1));
     }
 }
