@@ -37,7 +37,7 @@ use datafusion::common::TableReference;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use futures::stream::{self, FusedStream};
+use futures::stream;
 use futures::{Stream, StreamExt};
 
 use snafu::prelude::*;
@@ -588,32 +588,65 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
     }
 }
 
-/// `rows` as Arrow batches of up to 4,000 rows, typed from `projected_schema` or else from
-/// the rows' columns. `guard` holds the connection until the rows reach their end, and cancels
-/// the query if they are dropped before it.
+/// The most rows a batch holds.
+const BATCH_ROWS: usize = 4_000;
+/// How many bytes of rows, as the server sent them, end a batch before it holds
+/// [`BATCH_ROWS`]: a batch holds at most this and one more row, however large the rows are.
+const BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// `rows` in groups of at most [`BATCH_ROWS`], each ending with the row that takes it to
+/// [`BATCH_BYTES`], a row's size being `bytes`. A failure is given in place of the rows read
+/// since the last group, and is the last thing given. `ended` is called once, when `rows` are
+/// seen to end: before a last group that is not full or a failure is given, and by the read
+/// after a last group that is full.
+fn grouped<T, E>(
+    rows: impl Stream<Item = std::result::Result<T, E>>,
+    bytes: impl Fn(&T) -> usize + Copy,
+    ended: impl FnOnce(),
+) -> impl Stream<Item = std::result::Result<Vec<T>, E>> {
+    let state = (Box::pin(rows.fuse()), Some(ended));
+    stream::try_unfold(state, move |(mut rows, mut ended)| async move {
+        let (mut group, mut held) = (Vec::new(), 0);
+        let mut failure = None;
+        while group.len() < BATCH_ROWS && held < BATCH_BYTES {
+            match rows.next().await {
+                Some(Ok(row)) if failure.is_none() => {
+                    held += bytes(&row);
+                    group.push(row);
+                }
+                // The server ends the rows after a failure, which leaves the connection to
+                // its next query. A closed connection fails again.
+                Some(Err(error)) if failure.is_none() => failure = Some(error),
+                Some(_) => break,
+                None => {
+                    if let Some(ended) = ended.take() {
+                        ended();
+                    }
+                    break;
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok((!group.is_empty()).then_some((group, (rows, ended)))),
+        }
+    })
+}
+
+/// `rows` as Arrow batches, each of one of their [`grouped`] groups, typed from
+/// `projected_schema` or else from the rows' columns. `guard` holds the connection until the
+/// rows reach their end, and cancels the query if they are dropped before it.
 async fn arrow_batches(
     rows: RowStream,
     mut guard: QueryGuard,
     projected_schema: Option<SchemaRef>,
 ) -> Result<SendableRecordBatchStream> {
-    // chunk the stream into groups of rows
-    let mut stream = Box::pin(rows.fuse().chunks(4_000));
-    let mut stream = stream::poll_fn(move |cx| {
-        let chunk = stream.as_mut().poll_next(cx);
-        // The final partial chunk may already have consumed PostgreSQL's EOF.
-        if stream.is_terminated() {
-            guard.finish();
-        }
-        chunk
-    })
-    .map(move |rows| {
-        let rows = rows
-            .into_iter()
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context(QuerySnafu)?;
+    let groups = grouped(rows, Row::raw_size_bytes, move || guard.finish());
+    let mut stream = Box::pin(groups.map(move |rows| {
+        let rows = rows.context(QuerySnafu)?;
         let rec = rows_to_arrow(rows.as_slice(), &projected_schema).context(ConversionSnafu)?;
         Ok::<_, PostgresError>(rec)
-    });
+    }));
 
     let Some(first_chunk) = stream.next().await else {
         return Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -994,5 +1027,72 @@ impl PostgresConnection {
             })?;
 
         Ok(rec.schema())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::executor::block_on;
+
+    /// The rows each group of `rows` holds and whether they had ended when it was given, as
+    /// a reader that stops at a failure reads them; then whether they had ended when it
+    /// stopped, and the failure.
+    #[allow(clippy::type_complexity)]
+    fn read(
+        rows: Vec<std::result::Result<usize, &'static str>>,
+    ) -> (Vec<(usize, bool)>, bool, Option<&'static str>) {
+        let ended = std::cell::Cell::new(false);
+        let mut groups = Box::pin(grouped(
+            stream::iter(rows),
+            |bytes| *bytes,
+            || {
+                assert!(!ended.replace(true), "the rows end once");
+            },
+        ));
+        let mut given = Vec::new();
+        while let Some(group) = block_on(groups.next()) {
+            match group {
+                Ok(rows) => given.push((rows.len(), ended.get())),
+                Err(failure) => return (given, ended.get(), Some(failure)),
+            }
+        }
+        (given, ended.get(), None)
+    }
+
+    #[test]
+    fn a_batch_ends_at_its_rows_or_its_bytes() {
+        assert_eq!(read(vec![]), (vec![], true, None));
+        assert_eq!(
+            read(vec![Ok(1); BATCH_ROWS]),
+            (vec![(BATCH_ROWS, false)], true, None)
+        );
+        assert_eq!(
+            read(vec![Ok(1); BATCH_ROWS + 1]),
+            (vec![(BATCH_ROWS, false), (1, true)], true, None)
+        );
+        assert_eq!(
+            read(vec![Ok(BATCH_BYTES / 4); 9]),
+            (vec![(4, false), (4, false), (1, true)], true, None)
+        );
+        // A row no batch has room for is a batch of its own.
+        assert_eq!(
+            read(vec![Ok(2 * BATCH_BYTES); 2]),
+            (vec![(1, false), (1, false)], true, None)
+        );
+    }
+
+    #[test]
+    fn a_failure_ends_the_rows_unless_the_connection_failed() {
+        // Rows before a failure are never given as if they were all.
+        assert_eq!(
+            read(vec![Ok(1), Err("failed")]),
+            (vec![], true, Some("failed"))
+        );
+        // A closed connection fails every read.
+        assert_eq!(
+            read(vec![Ok(1), Err("failed"), Err("closed")]),
+            (vec![], false, Some("failed"))
+        );
     }
 }

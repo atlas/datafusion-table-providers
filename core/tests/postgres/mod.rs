@@ -2246,6 +2246,75 @@ async fn test_postgres_a_query_abandoned_before_its_first_row_is_cancelled() {
     );
 }
 
+/// Large rows come in batches of about 16 MiB, long before there are 4,000 of them.
+#[test_log::test(tokio::test)]
+async fn test_postgres_a_batch_of_large_rows_ends_at_its_bytes() {
+    let params = common::get_pg_params(postgres_port().await);
+    let pool = PostgresConnectionPool::new(to_secret_map(params))
+        .await
+        .expect("Postgres connection pool should be created");
+    let conn = pool
+        .connect_direct()
+        .await
+        .expect("Connection should be established");
+    let rows = conn
+        .query_arrow(
+            "SELECT repeat('x', 6 * 1024 * 1024) AS value FROM generate_series(1, 7)",
+            &[],
+            None,
+        )
+        .await
+        .expect("the query should start");
+    let batches = futures::TryStreamExt::try_collect::<Vec<_>>(rows)
+        .await
+        .expect("the rows should be read");
+    let sizes: Vec<_> = batches.iter().map(|batch| batch.num_rows()).collect();
+    assert_eq!(sizes, [3, 3, 1]);
+}
+
+/// A query the server fails after some of its rows leaves its connection to the next query,
+/// though its reader stops at the failure.
+#[test_log::test(tokio::test)]
+async fn test_postgres_a_query_failing_partway_keeps_its_connection() {
+    let port = postgres_port().await;
+    let mut params = common::get_pg_params(port);
+    params.insert("pg_connection_pool_size".to_string(), "1".to_string());
+    let pool = PostgresConnectionPool::new(to_secret_map(params))
+        .await
+        .expect("Postgres connection pool should be created");
+    let before = backend_pid(&pool).await;
+
+    // In the first batch, and in a later one.
+    for failing in [10, 5000] {
+        let conn = pool
+            .connect_direct()
+            .await
+            .expect("Connection should be established");
+        let sql = format!("SELECT 1 / (i - {failing}) AS value FROM generate_series(1, 6000) AS i");
+        let error = match conn.query_arrow(&sql, &[], None).await {
+            Ok(rows) => futures::TryStreamExt::try_collect::<Vec<_>>(rows)
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}")),
+            Err(error) => Err(format!("{error:?}")),
+        }
+        .expect_err("the query divides by zero");
+        assert!(error.contains("division by zero"), "{error}");
+
+        let next = conn
+            .query_arrow("SELECT 1 AS value", &[], None)
+            .await
+            .expect("the connection should take another query");
+        assert_eq!(futures::StreamExt::count(next).await, 1);
+        drop(conn);
+        assert_eq!(
+            backend_pid(&pool).await,
+            before,
+            "the connection should be reused after a failure at row {failing}"
+        );
+    }
+}
+
 /// Parameters sent with their types are taken as those types: an `int8` compared with an
 /// `int4` column and an unused parameter bound as a typed `NULL`, both of which inferring the
 /// parameters' types refuses. An empty result has an empty schema, and dropping the stream
