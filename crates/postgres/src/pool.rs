@@ -125,6 +125,8 @@ pub enum ConnectionManagerError {
     Postgres(tokio_postgres::Error),
     /// An error from the password provider.
     PasswordProvider(Box<dyn std::error::Error + Send + Sync>),
+    /// The server did not answer in time.
+    TimedOut,
 }
 
 impl std::fmt::Display for ConnectionManagerError {
@@ -132,6 +134,7 @@ impl std::fmt::Display for ConnectionManagerError {
         match self {
             Self::Postgres(e) => write!(f, "{e}"),
             Self::PasswordProvider(e) => write!(f, "password provider error: {e}"),
+            Self::TimedOut => write!(f, "the server did not answer in time"),
         }
     }
 }
@@ -141,6 +144,7 @@ impl std::error::Error for ConnectionManagerError {
         match self {
             Self::Postgres(e) => Some(e),
             Self::PasswordProvider(e) => Some(e.as_ref()),
+            Self::TimedOut => None,
         }
     }
 }
@@ -217,6 +221,20 @@ async fn configure_session(
     Ok(())
 }
 
+/// How long a pool's new connection may take, from its password to its session's settings.
+/// bb8 sets no limit of its own, and counts the connection against the pool's size until the
+/// attempt ends.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the check of a pooled connection may take before the connection is dropped.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What ends a connection that waits on a server that went away without closing it, after a
+/// minute, in a connection string's words, which a caller's own string overrides. Sent data
+/// has no limit of its own: `tcp_user_timeout` would also end a connection whose server is
+/// only slow to read a `COPY`.
+const DEAD_PEER: &str = "keepalives_idle=30 keepalives_interval=10 keepalives_retries=3 ";
+
 /// How long a request to cancel a query may take before it is abandoned.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -281,11 +299,8 @@ impl DerefMut for PooledClient {
     }
 }
 
-impl bb8::ManageConnection for ConnectionManager {
-    type Connection = PooledClient;
-    type Error = ConnectionManagerError;
-
-    async fn connect(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
+impl ConnectionManager {
+    async fn open(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
         let tls = self.tls.clone();
         let (client, connection) = if let Some(provider) = &self.password_provider {
             let password = provider
@@ -314,17 +329,36 @@ impl bb8::ManageConnection for ConnectionManager {
             in_transaction: AtomicBool::new(false),
         })
     }
+}
+
+impl bb8::ManageConnection for ConnectionManager {
+    type Connection = PooledClient;
+    type Error = ConnectionManagerError;
+
+    async fn connect(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
+        tokio::time::timeout(CONNECT_TIMEOUT, self.open())
+            .await
+            .unwrap_or(Err(ConnectionManagerError::TimedOut))
+    }
 
     async fn is_valid(
         &self,
         conn: &mut PooledClient,
     ) -> std::result::Result<(), ConnectionManagerError> {
-        if conn.in_transaction.load(Ordering::Relaxed) {
-            conn.batch_execute("ROLLBACK").await?;
-            conn.in_transaction.store(false, Ordering::Relaxed);
-            return Ok(());
-        }
-        conn.simple_query("").await.map(|_| ())?;
+        // Retired while it is checked, so a check its caller stops waiting for drops the
+        // connection instead of handing it out again.
+        conn.retired.store(true, Ordering::Relaxed);
+        tokio::time::timeout(CHECK_TIMEOUT, async {
+            if conn.in_transaction.load(Ordering::Relaxed) {
+                conn.batch_execute("ROLLBACK").await?;
+                conn.in_transaction.store(false, Ordering::Relaxed);
+                return Ok(());
+            }
+            conn.simple_query("").await.map(|_| ())
+        })
+        .await
+        .map_err(|_| ConnectionManagerError::TimedOut)??;
+        conn.retired.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -707,7 +741,7 @@ fn parse_connection_string(
 /// The connection `params` configure, and whether to check first that its hosts resolve and
 /// accept TCP: not when `hostaddr` pins the addresses, which are then all that is contacted.
 fn config_from(params: &HashMap<String, SecretString>) -> Result<(Config, bool)> {
-    let mut connection_string = match params
+    let connection_string = match params
         .get("connection_string")
         .map(SecretBox::expose_secret)
     {
@@ -739,7 +773,7 @@ fn config_from(params: &HashMap<String, SecretString>) -> Result<(Config, bool)>
 
     // Password is never included in the connection string — it flows
     // through the PasswordProvider on each connection instead.
-    connection_string.push_str(format!("sslmode={mode} ").as_str());
+    let connection_string = format!("{DEAD_PEER}{connection_string}sslmode={mode} ");
     let mut config = Config::from_str(connection_string.as_str()).context(ConnectionPoolSnafu)?;
 
     apply_optional_session_params(&mut config, params);
@@ -882,6 +916,9 @@ fn map_pool_build_error(e: ConnectionManagerError) -> Error {
     match e {
         ConnectionManagerError::Postgres(e) => Error::ConnectionPoolError { source: e },
         ConnectionManagerError::PasswordProvider(e) => Error::PasswordProviderError { source: e },
+        ConnectionManagerError::TimedOut => Error::ConnectionPoolRunError {
+            source: bb8::RunError::TimedOut,
+        },
     }
 }
 
@@ -893,9 +930,11 @@ fn map_pool_run_error(e: bb8::RunError<ConnectionManagerError>) -> Error {
         bb8::RunError::User(ConnectionManagerError::PasswordProvider(e)) => {
             Error::PasswordProviderError { source: e }
         }
-        bb8::RunError::TimedOut => Error::ConnectionPoolRunError {
-            source: bb8::RunError::TimedOut,
-        },
+        bb8::RunError::User(ConnectionManagerError::TimedOut) | bb8::RunError::TimedOut => {
+            Error::ConnectionPoolRunError {
+                source: bb8::RunError::TimedOut,
+            }
+        }
     }
 }
 
@@ -1022,6 +1061,35 @@ mod tests {
 
         assert_eq!(config.get_options(), Some("-c statement_timeout=5000"));
         assert_eq!(config.get_application_name(), Some("semvia"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_answers_does_not_hold_a_new_connection() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port().to_string();
+        let (config, _) = config_from(&params(&[
+            ("host", "customer.test"),
+            ("hostaddr", "127.0.0.1"),
+            ("port", &port),
+            ("user", "u"),
+            ("sslmode", "disable"),
+        ]))
+        .unwrap();
+        let manager = ConnectionManager::new(config, tls::connector("disable", None).unwrap());
+        let connected = bb8::ManageConnection::connect(&manager).await;
+        assert!(matches!(connected, Err(ConnectionManagerError::TimedOut)));
+    }
+
+    #[test]
+    fn a_dead_peer_is_noticed_unless_the_connection_string_says_when() {
+        let (config, _) = config_from(&params(PINNED)).unwrap();
+        assert_eq!(config.get_keepalives_idle(), Duration::from_secs(30));
+        let (config, _) = config_from(&params(&[(
+            "connection_string",
+            "host=customer.test user=u keepalives_idle=60 sslmode=disable",
+        )]))
+        .unwrap();
+        assert_eq!(config.get_keepalives_idle(), Duration::from_secs(60));
     }
 
     fn params(entries: &[(&str, &str)]) -> HashMap<String, SecretString> {
