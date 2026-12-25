@@ -8,6 +8,7 @@ use crate::conn::{PostgresConnection, PostgresPooledConnection};
 use crate::tls;
 use arrow::datatypes::SchemaRef;
 use datafusion::common::TableReference;
+use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -127,7 +128,8 @@ pub enum ConnectionManagerError {
     Postgres(tokio_postgres::Error),
     /// An error from the password provider.
     PasswordProvider(Box<dyn std::error::Error + Send + Sync>),
-    /// A pooled connection left its checks unanswered for [`CHECK_TIMEOUT`].
+    /// The server left a login unanswered for [`LOGIN_TIMEOUT`], or the checks of a pooled
+    /// connection for [`CHECK_TIMEOUT`].
     Unanswered,
 }
 
@@ -223,6 +225,23 @@ async fn configure_session(
     Ok(())
 }
 
+/// How long a new connection may take until its session is set up, on top of the wait for
+/// each of its hosts to accept, which `connect_timeout` limits. With the default of that, the
+/// login of a single host ends before a caller stops waiting for the pool, which tries again.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// When a login that starts now is given up: in effect never, if `config` lets a host take
+/// any time to accept.
+fn login_deadline(config: &Config) -> Instant {
+    const NEVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let hosts = u32::try_from(config.get_hosts().len()).unwrap_or(u32::MAX);
+    let limit = config.get_connect_timeout().map_or(NEVER, |accept| {
+        let accept = accept.saturating_mul(hosts);
+        accept.saturating_add(LOGIN_TIMEOUT).min(NEVER)
+    });
+    Instant::now() + limit
+}
+
 /// How long checks may wait on a pooled connection without an answer, added up, before it is
 /// closed. A caller that stops waiting sooner puts it back into the pool.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -313,17 +332,17 @@ impl bb8::ManageConnection for ConnectionManager {
 
     async fn connect(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
         let tls = self.tls.clone();
-        let (client, connection) = if let Some(provider) = &self.password_provider {
+        let mut config = Cow::Borrowed(&self.config);
+        if let Some(provider) = &self.password_provider {
             let password = provider
                 .get_password()
                 .await
                 .map_err(ConnectionManagerError::PasswordProvider)?;
-            let mut config = self.config.clone();
-            config.password(password.expose_secret());
-            config.connect(tls).await?
-        } else {
-            self.config.connect(tls).await?
-        };
+            config.to_mut().password(password.expose_secret());
+        }
+        let deadline = login_deadline(&config);
+        let login = tokio::time::timeout_at(deadline, config.connect(tls)).await;
+        let (client, connection) = login.map_err(|_| ConnectionManagerError::Unanswered)??;
         let driver = tokio::spawn(async move {
             if let Err(e) = connection.await {
                 tracing::debug!("postgres connection error: {e}");
@@ -331,7 +350,12 @@ impl bb8::ManageConnection for ConnectionManager {
         })
         .abort_handle();
 
-        configure_session(&client).await?;
+        let configured = tokio::time::timeout_at(deadline, configure_session(&client)).await;
+        let Ok(configured) = configured else {
+            driver.abort();
+            return Err(ConnectionManagerError::Unanswered);
+        };
+        configured?;
 
         Ok(PooledClient {
             client,
@@ -935,9 +959,9 @@ fn classify_connection_error(err: tokio_postgres::Error) -> Error {
 }
 
 async fn test_connection(config: &Config, connector: tls::Connector) -> Result<()> {
-    config
-        .connect(connector)
-        .await
+    let login = tokio::time::timeout_at(login_deadline(config), config.connect(connector)).await;
+    login
+        .map_err(|_| map_pool_build_error(ConnectionManagerError::Unanswered))?
         .map(|_| ())
         .map_err(classify_connection_error)
 }
@@ -1097,29 +1121,17 @@ mod tests {
     async fn a_connection_whose_server_stopped_answering_is_closed() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        const READY: &[u8] = b"Z\0\0\0\x05I";
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port().to_string();
+        let (listener, manager) = local_server().await;
         let server = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut read = [0; 1024];
             assert_ne!(socket.read(&mut read).await.unwrap(), 0);
-            let login = [b"R\0\0\0\x08\0\0\0\0".as_slice(), READY].concat();
-            socket.write_all(&login).await.unwrap();
+            socket.write_all(LOGGED_IN).await.unwrap();
             assert_ne!(socket.read(&mut read).await.unwrap(), 0);
-            let set = [b"C\0\0\0\x08SET\0".as_slice(), READY].concat();
-            socket.write_all(&set).await.unwrap();
+            let set = b"C\0\0\0\x08SET\0Z\0\0\0\x05I";
+            socket.write_all(set).await.unwrap();
             socket
         };
-        let (config, _) = config_from(&params(&[
-            ("host", "customer.test"),
-            ("hostaddr", "127.0.0.1"),
-            ("port", &port),
-            ("user", "u"),
-            ("sslmode", "disable"),
-        ]))
-        .unwrap();
-        let manager = ConnectionManager::new(config, tls::connector("disable", None).unwrap());
         let (conn, mut socket) = tokio::join!(bb8::ManageConnection::connect(&manager), server);
         let mut conn = conn.unwrap();
 
@@ -1142,6 +1154,65 @@ mod tests {
         assert!(bb8::ManageConnection::has_broken(&manager, &mut conn));
         let mut rest = Vec::new();
         socket.read_to_end(&mut rest).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_goes_silent_during_a_login_does_not_hold_the_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for logged_in in [false, true] {
+            let (listener, manager) = local_server().await;
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut read = [0; 1024];
+                assert_ne!(socket.read(&mut read).await.unwrap(), 0);
+                if logged_in {
+                    socket.write_all(LOGGED_IN).await.unwrap();
+                    assert_ne!(socket.read(&mut read).await.unwrap(), 0);
+                }
+                // The clock then skips to the next timer.
+                tokio::time::pause();
+                socket
+            };
+            let (conn, mut socket) = tokio::join!(bb8::ManageConnection::connect(&manager), server);
+            tokio::time::resume();
+            assert!(matches!(conn, Err(ConnectionManagerError::Unanswered)));
+            let mut rest = Vec::new();
+            socket.read_to_end(&mut rest).await.unwrap();
+        }
+    }
+
+    /// What a server sends to accept a login without a password.
+    const LOGGED_IN: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
+
+    async fn local_server() -> (tokio::net::TcpListener, ConnectionManager) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let (config, _) = config_from(&params(&[
+            ("host", "customer.test"),
+            ("hostaddr", "127.0.0.1"),
+            ("port", &port),
+            ("user", "u"),
+            ("sslmode", "disable"),
+        ]))
+        .unwrap();
+        let connector = tls::connector("disable", None).unwrap();
+        (listener, ConnectionManager::new(config, connector))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_has_time_for_every_host_to_accept() {
+        for (timeout, seconds) in [("", 30), ("connect_timeout=40", 100)] {
+            let string = format!("host=a.test,b.test user=u sslmode=disable {timeout}");
+            let (config, _) = config_from(&params(&[("connection_string", &string)])).unwrap();
+            let limit = login_deadline(&config) - Instant::now();
+            assert_eq!(limit, Duration::from_secs(seconds));
+        }
+        for timeout in ["0", "9000000000000000000"] {
+            let string = format!("host=a.test user=u sslmode=disable connect_timeout={timeout}");
+            let (config, _) = config_from(&params(&[("connection_string", &string)])).unwrap();
+            assert!(login_deadline(&config) - Instant::now() > Duration::from_secs(86_400));
+        }
     }
 
     #[test]
