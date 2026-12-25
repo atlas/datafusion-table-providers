@@ -243,7 +243,8 @@ fn login_deadline(config: &Config) -> Instant {
 }
 
 /// How long checks may wait on a pooled connection without an answer, added up, before it is
-/// closed. A caller that stops waiting sooner puts it back into the pool.
+/// closed. A caller that stops waiting sooner puts it back into the pool. The rollback that
+/// ends a query's transaction may wait as long.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a request to cancel a query may take before it is abandoned.
@@ -305,6 +306,13 @@ impl PooledClient {
                 ),
             }
         });
+    }
+
+    /// Closes a connection whose server stopped answering. A statement may still run on it,
+    /// and the driver would keep the socket until the server answers.
+    fn abandon(&self) {
+        self.cancel_query();
+        self.driver.abort();
     }
 
     pub(crate) fn is_retired(&self) -> bool {
@@ -389,10 +397,7 @@ impl bb8::ManageConnection for ConnectionManager {
         let answered = tokio::time::timeout(left, check).await;
         drop(waited);
         let Ok(answered) = answered else {
-            // An abandoned statement may still run on it, and the driver would keep the
-            // socket until the server answers.
-            conn.cancel_query();
-            conn.driver.abort();
+            conn.abandon();
             return Err(ConnectionManagerError::Unanswered);
         };
         conn.unanswered = Duration::ZERO;
@@ -682,11 +687,13 @@ pub(crate) fn end_transaction(conn: Arc<PostgresPooledConnection>) {
         return;
     };
     runtime.spawn(async move {
-        match conn.batch_execute("ROLLBACK").await {
-            Ok(()) => conn.in_transaction.store(false, Ordering::Relaxed),
+        let rollback = conn.batch_execute("ROLLBACK");
+        match tokio::time::timeout(CHECK_TIMEOUT, rollback).await {
+            Ok(Ok(())) => conn.in_transaction.store(false, Ordering::Relaxed),
             // Left marked, so the pool tries again before handing it out, and discards it
             // if that fails too.
-            Err(e) => tracing::debug!("could not roll back a postgres transaction: {e}"),
+            Ok(Err(e)) => tracing::debug!("could not roll back a postgres transaction: {e}"),
+            Err(_) => conn.abandon(),
         }
     });
 }
@@ -1180,6 +1187,45 @@ mod tests {
             let mut rest = Vec::new();
             socket.read_to_end(&mut rest).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_rollback_the_server_does_not_answer_gives_the_connection_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (listener, manager) = local_server().await;
+        let pool = bb8::Pool::builder()
+            .max_size(1)
+            .test_on_check_out(false)
+            .build_unchecked(manager);
+        let accept = async || {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut read = [0; 1024];
+            assert_ne!(socket.read(&mut read).await.unwrap(), 0);
+            socket.write_all(LOGGED_IN).await.unwrap();
+            assert_ne!(socket.read(&mut read).await.unwrap(), 0);
+            let set = b"C\0\0\0\x08SET\0Z\0\0\0\x05I";
+            socket.write_all(set).await.unwrap();
+            socket
+        };
+        let (conn, mut socket) = tokio::join!(pool.get_owned(), accept());
+        let conn = conn.unwrap();
+        conn.in_transaction.store(true, Ordering::Relaxed);
+
+        end_transaction(Arc::new(conn));
+        let mut read = [0; 1024];
+        let sent = socket.read(&mut read).await.unwrap();
+        assert!(read[..sent].windows(8).any(|sent| sent == b"ROLLBACK"));
+        // The clock then skips to the next timer.
+        tokio::time::pause();
+        let mut rest = Vec::new();
+        socket.read_to_end(&mut rest).await.unwrap();
+        tokio::time::resume();
+
+        // The request to cancel the rollback comes first, on a connection of its own.
+        drop(listener.accept().await.unwrap());
+        let (conn, _socket) = tokio::join!(pool.get_owned(), accept());
+        assert!(!conn.unwrap().is_retired());
     }
 
     /// What a server sends to accept a login without a password.
