@@ -8,6 +8,7 @@ use crate::conn::{PostgresConnection, PostgresPooledConnection};
 use crate::tls;
 use arrow::datatypes::SchemaRef;
 use datafusion::common::TableReference;
+use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -224,9 +225,18 @@ async fn configure_session(
     Ok(())
 }
 
-/// How long logging in may take, over every address of the server, and then setting the
-/// session up. `connect_timeout` covers only the wait for an address to accept.
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a new connection may take, over every address of the server, until its session
+/// is set up. `connect_timeout` covers only the wait for an address to accept. This is
+/// shorter than a caller waits for the pool, so that the pool can try again meanwhile.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// When a login that starts now is given up. A longer `connect_timeout` extends it.
+fn login_deadline(config: &Config) -> Instant {
+    let now = Instant::now();
+    let accept = config.get_connect_timeout().copied().unwrap_or_default();
+    now.checked_add(accept.max(LOGIN_TIMEOUT))
+        .unwrap_or(now + LOGIN_TIMEOUT)
+}
 
 /// How long checks may wait on a pooled connection without an answer, added up, before it is
 /// closed. A caller that stops waiting sooner puts it back into the pool.
@@ -318,17 +328,16 @@ impl bb8::ManageConnection for ConnectionManager {
 
     async fn connect(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
         let tls = self.tls.clone();
-        let login = if let Some(provider) = &self.password_provider {
+        let mut config = Cow::Borrowed(&self.config);
+        if let Some(provider) = &self.password_provider {
             let password = provider
                 .get_password()
                 .await
                 .map_err(ConnectionManagerError::PasswordProvider)?;
-            let mut config = self.config.clone();
-            config.password(password.expose_secret());
-            tokio::time::timeout(LOGIN_TIMEOUT, config.connect(tls)).await
-        } else {
-            tokio::time::timeout(LOGIN_TIMEOUT, self.config.connect(tls)).await
-        };
+            config.to_mut().password(password.expose_secret());
+        }
+        let deadline = login_deadline(&config);
+        let login = tokio::time::timeout_at(deadline, config.connect(tls)).await;
         let (client, connection) = login.map_err(|_| ConnectionManagerError::Unanswered)??;
         let driver = tokio::spawn(async move {
             if let Err(e) = connection.await {
@@ -337,7 +346,7 @@ impl bb8::ManageConnection for ConnectionManager {
         })
         .abort_handle();
 
-        let configured = tokio::time::timeout(LOGIN_TIMEOUT, configure_session(&client)).await;
+        let configured = tokio::time::timeout_at(deadline, configure_session(&client)).await;
         let Ok(configured) = configured else {
             driver.abort();
             return Err(ConnectionManagerError::Unanswered);
@@ -946,7 +955,7 @@ fn classify_connection_error(err: tokio_postgres::Error) -> Error {
 }
 
 async fn test_connection(config: &Config, connector: tls::Connector) -> Result<()> {
-    let login = tokio::time::timeout(LOGIN_TIMEOUT, config.connect(connector)).await;
+    let login = tokio::time::timeout_at(login_deadline(config), config.connect(connector)).await;
     login
         .map_err(|_| map_pool_build_error(ConnectionManagerError::Unanswered))?
         .map(|_| ())
