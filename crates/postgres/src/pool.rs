@@ -676,16 +676,13 @@ impl Drop for ExportedSnapshot {
 /// Returns `conn` to its pool, rolling back the transaction that may be open on it first.
 ///
 /// The pool would roll it back before handing the connection out again anyway, but until
-/// then the transaction would keep the rows its snapshot sees from being vacuumed. Without
-/// a runtime to roll back on, it is left to the pool.
+/// then the transaction would keep the rows its snapshot sees from being vacuumed.
 pub(crate) fn end_transaction(conn: Arc<PostgresPooledConnection>) {
     // A connection whose query was cancelled is discarded, not handed out again.
     if !conn.in_transaction.load(Ordering::Relaxed) || conn.is_retired() {
         return;
     }
-    let Ok(runtime) = Handle::try_current() else {
-        return;
-    };
+    let runtime = conn.runtime.clone();
     runtime.spawn(async move {
         let rollback = conn.batch_execute("ROLLBACK");
         match tokio::time::timeout(CHECK_TIMEOUT, rollback).await {
@@ -693,6 +690,8 @@ pub(crate) fn end_transaction(conn: Arc<PostgresPooledConnection>) {
             // Left marked, so the pool tries again before handing it out, and discards it
             // if that fails too.
             Ok(Err(e)) => tracing::debug!("could not roll back a postgres transaction: {e}"),
+            // Another query on the connection may be what it waits for.
+            Err(_) if Arc::strong_count(&conn) > 1 => {}
             Err(_) => conn.abandon(),
         }
     });
@@ -1199,9 +1198,14 @@ mod tests {
             .test_on_check_out(false)
             .build_unchecked(manager);
         let accept = async || {
-            let (mut socket, _) = listener.accept().await.unwrap();
             let mut read = [0; 1024];
-            assert_ne!(socket.read(&mut read).await.unwrap(), 0);
+            // A request to cancel a query has 16 bytes, on a connection of its own.
+            let mut socket = loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                if matches!(socket.read(&mut read).await, Ok(sent) if sent > 16) {
+                    break socket;
+                }
+            };
             socket.write_all(LOGGED_IN).await.unwrap();
             assert_ne!(socket.read(&mut read).await.unwrap(), 0);
             let set = b"C\0\0\0\x08SET\0Z\0\0\0\x05I";
@@ -1209,21 +1213,21 @@ mod tests {
             socket
         };
         let (conn, mut socket) = tokio::join!(pool.get_owned(), accept());
-        let conn = conn.unwrap();
+        let conn = Arc::new(conn.unwrap());
         conn.in_transaction.store(true, Ordering::Relaxed);
 
-        end_transaction(Arc::new(conn));
+        end_transaction(Arc::clone(&conn));
         let mut read = [0; 1024];
         let sent = socket.read(&mut read).await.unwrap();
         assert!(read[..sent].windows(8).any(|sent| sent == b"ROLLBACK"));
-        // The clock then skips to the next timer.
         tokio::time::pause();
+        tokio::time::sleep(CHECK_TIMEOUT * 2).await;
+        assert!(!conn.is_retired(), "another query may use it");
+
+        end_transaction(conn);
         let mut rest = Vec::new();
         socket.read_to_end(&mut rest).await.unwrap();
         tokio::time::resume();
-
-        // The request to cancel the rollback comes first, on a connection of its own.
-        drop(listener.accept().await.unwrap());
         let (conn, _socket) = tokio::join!(pool.get_owned(), accept());
         assert!(!conn.unwrap().is_retired());
     }
