@@ -223,8 +223,8 @@ async fn configure_session(
     Ok(())
 }
 
-/// How long a pooled connection may leave its checks unanswered, from the first of them,
-/// before it is closed. A caller that stops waiting sooner puts it back into the pool.
+/// How long checks may wait on a pooled connection without an answer, added up, before it is
+/// closed. A caller that stops waiting sooner puts it back into the pool.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a request to cancel a query may take before it is abandoned.
@@ -241,8 +241,20 @@ pub struct PooledClient {
     pub(crate) in_transaction: AtomicBool,
     /// The task that drives the connection, which holds its socket.
     driver: AbortHandle,
-    /// When the first check since the last answered one began.
-    unanswered_since: Option<Instant>,
+    /// How long checks have waited since the last one that was answered.
+    unanswered: Duration,
+}
+
+/// Adds the time until it is dropped to `total`.
+struct Waited<'a> {
+    from: Instant,
+    total: &'a mut Duration,
+}
+
+impl Drop for Waited<'_> {
+    fn drop(&mut self) {
+        *self.total += self.from.elapsed();
+    }
 }
 
 impl std::fmt::Debug for PooledClient {
@@ -328,7 +340,7 @@ impl bb8::ManageConnection for ConnectionManager {
             retired: AtomicBool::new(false),
             in_transaction: AtomicBool::new(false),
             driver,
-            unanswered_since: None,
+            unanswered: Duration::ZERO,
         })
     }
 
@@ -336,23 +348,30 @@ impl bb8::ManageConnection for ConnectionManager {
         &self,
         conn: &mut PooledClient,
     ) -> std::result::Result<(), ConnectionManagerError> {
-        let since = *conn.unanswered_since.get_or_insert_with(Instant::now);
+        let left = CHECK_TIMEOUT.saturating_sub(conn.unanswered);
+        let waited = Waited {
+            from: Instant::now(),
+            total: &mut conn.unanswered,
+        };
+        let (client, in_transaction) = (&conn.client, &conn.in_transaction);
         let check = async {
-            if conn.in_transaction.load(Ordering::Relaxed) {
-                conn.batch_execute("ROLLBACK").await?;
-                conn.in_transaction.store(false, Ordering::Relaxed);
+            if in_transaction.load(Ordering::Relaxed) {
+                client.batch_execute("ROLLBACK").await?;
+                in_transaction.store(false, Ordering::Relaxed);
                 return Ok(());
             }
-            conn.simple_query("").await.map(|_| ())
+            client.simple_query("").await.map(|_| ())
         };
-        let Ok(answered) = tokio::time::timeout_at(since + CHECK_TIMEOUT, check).await else {
+        let answered = tokio::time::timeout(left, check).await;
+        drop(waited);
+        let Ok(answered) = answered else {
             // An abandoned statement may still run on it, and the driver would keep the
             // socket until the server answers.
             conn.cancel_query();
             conn.driver.abort();
             return Err(ConnectionManagerError::Unanswered);
         };
-        conn.unanswered_since = None;
+        conn.unanswered = Duration::ZERO;
         Ok(answered?)
     }
 
@@ -1104,19 +1123,22 @@ mod tests {
         let (conn, mut socket) = tokio::join!(bb8::ManageConnection::connect(&manager), server);
         let mut conn = conn.unwrap();
 
-        let given_up = Duration::from_millis(100);
-        let check = bb8::ManageConnection::is_valid(&manager, &mut conn);
-        assert!(tokio::time::timeout(given_up, check).await.is_err());
-        assert!(!bb8::ManageConnection::has_broken(&manager, &mut conn));
-
+        // Each check's caller stops waiting after 4 seconds; between them the connection is
+        // idle, which does not count.
         tokio::time::pause();
-        tokio::time::advance(CHECK_TIMEOUT).await;
-        tokio::time::resume();
+        let given_up = Duration::from_secs(4);
+        for _ in 0..2 {
+            let check = bb8::ManageConnection::is_valid(&manager, &mut conn);
+            assert!(tokio::time::timeout(given_up, check).await.is_err());
+            assert!(!bb8::ManageConnection::has_broken(&manager, &mut conn));
+            tokio::time::advance(CHECK_TIMEOUT).await;
+        }
         let check = bb8::ManageConnection::is_valid(&manager, &mut conn);
         assert!(matches!(
             tokio::time::timeout(given_up, check).await,
             Ok(Err(ConnectionManagerError::Unanswered))
         ));
+        tokio::time::resume();
         assert!(bb8::ManageConnection::has_broken(&manager, &mut conn));
         let mut rest = Vec::new();
         socket.read_to_end(&mut rest).await.unwrap();
