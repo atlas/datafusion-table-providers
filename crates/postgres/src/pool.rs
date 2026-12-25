@@ -23,6 +23,8 @@ use datafusion_table_providers_common::{
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use snafu::{prelude::*, ResultExt};
 use tokio::runtime::Handle;
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
 use tokio_postgres;
 
 use datafusion_table_providers_common::sql::db_connection_pool::{
@@ -221,19 +223,21 @@ async fn configure_session(
     Ok(())
 }
 
-/// How long a pool's new connection may take, from its password to its session's settings.
-/// bb8 sets no limit of its own, and counts the connection against the pool's size until the
-/// attempt ends.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long each address may take to accept a connection, unless the caller's
+/// `connect_timeout` says: the next address is tried after it.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long the check of a pooled connection may take before the connection is dropped.
+/// How long a new connection may take besides reaching its addresses: its password, TLS,
+/// login and session settings. bb8 sets no limit of its own, and counts the connection
+/// against the pool's size until the attempt ends.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a pooled connection may leave its checks unanswered before it is dropped, over
+/// every check since the first that got no answer.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What ends a connection that waits on a server that went away without closing it, after a
-/// minute, in a connection string's words, which a caller's own string overrides. Sent data
-/// has no limit of its own: `tcp_user_timeout` would also end a connection whose server is
-/// only slow to read a `COPY`.
-const DEAD_PEER: &str = "keepalives_idle=30 keepalives_interval=10 keepalives_retries=3 ";
+/// How long each check waits at least, whenever the first unanswered one was.
+const SHORTEST_CHECK: Duration = Duration::from_secs(1);
 
 /// How long a request to cancel a query may take before it is abandoned.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -247,6 +251,22 @@ pub struct PooledClient {
     /// Whether a transaction may be open on it, which the pool rolls back before handing it
     /// out again.
     pub(crate) in_transaction: AtomicBool,
+    /// When the first check since its last answer began.
+    unanswered_since: Option<Instant>,
+}
+
+/// Ends a connection's driver, and with it the session, unless the connection was kept.
+struct Driver {
+    task: AbortHandle,
+    kept: bool,
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.task.abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for PooledClient {
@@ -313,13 +333,18 @@ impl ConnectionManager {
         } else {
             self.config.connect(tls).await?
         };
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             if let Err(e) = connection.await {
                 tracing::debug!("postgres connection error: {e}");
             }
         });
+        let mut driver = Driver {
+            task: task.abort_handle(),
+            kept: false,
+        };
 
         configure_session(&client).await?;
+        driver.kept = true;
 
         Ok(PooledClient {
             client,
@@ -327,6 +352,7 @@ impl ConnectionManager {
             runtime: Handle::current(),
             retired: AtomicBool::new(false),
             in_transaction: AtomicBool::new(false),
+            unanswered_since: None,
         })
     }
 }
@@ -336,7 +362,12 @@ impl bb8::ManageConnection for ConnectionManager {
     type Error = ConnectionManagerError;
 
     async fn connect(&self) -> std::result::Result<PooledClient, ConnectionManagerError> {
-        tokio::time::timeout(CONNECT_TIMEOUT, self.open())
+        let addresses = self.config.get_hosts().len().max(1) as u32;
+        let reaching = self
+            .config
+            .get_connect_timeout()
+            .map_or(Duration::ZERO, |each| *each * addresses);
+        tokio::time::timeout(reaching + LOGIN_TIMEOUT, self.open())
             .await
             .unwrap_or(Err(ConnectionManagerError::TimedOut))
     }
@@ -345,21 +376,24 @@ impl bb8::ManageConnection for ConnectionManager {
         &self,
         conn: &mut PooledClient,
     ) -> std::result::Result<(), ConnectionManagerError> {
-        // Retired while it is checked, so a check its caller stops waiting for drops the
-        // connection instead of handing it out again.
-        conn.retired.store(true, Ordering::Relaxed);
-        tokio::time::timeout(CHECK_TIMEOUT, async {
+        let now = Instant::now();
+        let since = *conn.unanswered_since.get_or_insert(now);
+        let deadline = (since + CHECK_TIMEOUT).max(now + SHORTEST_CHECK);
+        let check = async {
             if conn.in_transaction.load(Ordering::Relaxed) {
                 conn.batch_execute("ROLLBACK").await?;
                 conn.in_transaction.store(false, Ordering::Relaxed);
                 return Ok(());
             }
             conn.simple_query("").await.map(|_| ())
-        })
-        .await
-        .map_err(|_| ConnectionManagerError::TimedOut)??;
-        conn.retired.store(false, Ordering::Relaxed);
-        Ok(())
+        };
+        let Ok(answered) = tokio::time::timeout_at(deadline, check).await else {
+            // An abandoned statement may still be running on it.
+            conn.cancel_query();
+            return Err(ConnectionManagerError::TimedOut);
+        };
+        conn.unanswered_since = None;
+        Ok(answered?)
     }
 
     fn has_broken(&self, conn: &mut PooledClient) -> bool {
@@ -741,7 +775,7 @@ fn parse_connection_string(
 /// The connection `params` configure, and whether to check first that its hosts resolve and
 /// accept TCP: not when `hostaddr` pins the addresses, which are then all that is contacted.
 fn config_from(params: &HashMap<String, SecretString>) -> Result<(Config, bool)> {
-    let connection_string = match params
+    let mut connection_string = match params
         .get("connection_string")
         .map(SecretBox::expose_secret)
     {
@@ -773,14 +807,34 @@ fn config_from(params: &HashMap<String, SecretString>) -> Result<(Config, bool)>
 
     // Password is never included in the connection string — it flows
     // through the PasswordProvider on each connection instead.
-    let connection_string = format!("{DEAD_PEER}{connection_string}sslmode={mode} ");
+    connection_string.push_str(format!("sslmode={mode} ").as_str());
     let mut config = Config::from_str(connection_string.as_str()).context(ConnectionPoolSnafu)?;
 
     apply_optional_session_params(&mut config, params);
     apply_hostaddr(&mut config, params)?;
+    notice_a_lost_server(&mut config);
 
     let verify = config.get_hostaddrs().is_empty();
     Ok((config, verify))
+}
+
+/// Gives up on an address that does not answer, and ends a connection that has waited a
+/// minute on a server that is gone, where the caller's connection string does not say when.
+/// Data already sent has no limit: `tcp_user_timeout` would also end a connection whose
+/// server is only slow to read a `COPY`.
+fn notice_a_lost_server(config: &mut Config) {
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(ADDRESS_TIMEOUT);
+    }
+    if config.get_keepalives_idle() == Config::new().get_keepalives_idle() {
+        config.keepalives_idle(Duration::from_secs(30));
+    }
+    if config.get_keepalives_interval().is_none() {
+        config.keepalives_interval(Duration::from_secs(10));
+    }
+    if config.get_keepalives_retries().is_none() {
+        config.keepalives_retries(3);
+    }
 }
 
 /// Pins each host to the IP address at the same position in `hostaddr`: TCP goes to the
@@ -1081,14 +1135,16 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_peer_is_noticed_unless_the_connection_string_says_when() {
+    fn a_lost_server_is_noticed_unless_the_connection_string_says_when() {
         let (config, _) = config_from(&params(PINNED)).unwrap();
+        assert_eq!(config.get_connect_timeout(), Some(&ADDRESS_TIMEOUT));
         assert_eq!(config.get_keepalives_idle(), Duration::from_secs(30));
         let (config, _) = config_from(&params(&[(
             "connection_string",
-            "host=customer.test user=u keepalives_idle=60 sslmode=disable",
+            "host=customer.test user=u connect_timeout=25 keepalives_idle=60 sslmode=disable",
         )]))
         .unwrap();
+        assert_eq!(config.get_connect_timeout(), Some(&Duration::from_secs(25)));
         assert_eq!(config.get_keepalives_idle(), Duration::from_secs(60));
     }
 
