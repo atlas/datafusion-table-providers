@@ -52,7 +52,7 @@ rustls = ["dep:rustls", "dep:rustls-native-certs", "dep:tokio-postgres-rustls"]
 [dev-dependencies]
 rcgen = { workspace = true }
 geozero = { version = "0.15.1", features = ["with-wkb"] }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["io-util", "net", "test-util"] }
 
 [package.metadata.docs.rs]
 all-features = true
