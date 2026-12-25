@@ -225,17 +225,21 @@ async fn configure_session(
     Ok(())
 }
 
-/// How long a new connection may take, over every address of the server, until its session
-/// is set up. `connect_timeout` covers only the wait for an address to accept. This is
-/// shorter than a caller waits for the pool, so that the pool can try again meanwhile.
+/// How long a new connection may take until its session is set up, on top of the wait for
+/// each of its hosts to accept, which `connect_timeout` limits. With the default of that, the
+/// login of a single host ends before a caller stops waiting for the pool, which tries again.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// When a login that starts now is given up. A longer `connect_timeout` extends it.
+/// When a login that starts now is given up: in effect never, if `config` lets a host take
+/// any time to accept.
 fn login_deadline(config: &Config) -> Instant {
-    let now = Instant::now();
-    let accept = config.get_connect_timeout().copied().unwrap_or_default();
-    now.checked_add(accept.max(LOGIN_TIMEOUT))
-        .unwrap_or(now + LOGIN_TIMEOUT)
+    const NEVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let hosts = u32::try_from(config.get_hosts().len()).unwrap_or(u32::MAX);
+    let limit = config.get_connect_timeout().map_or(NEVER, |accept| {
+        let accept = accept.saturating_mul(hosts);
+        accept.saturating_add(LOGIN_TIMEOUT).min(NEVER)
+    });
+    Instant::now() + limit
 }
 
 /// How long checks may wait on a pooled connection without an answer, added up, before it is
@@ -1194,6 +1198,21 @@ mod tests {
         .unwrap();
         let connector = tls::connector("disable", None).unwrap();
         (listener, ConnectionManager::new(config, connector))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_has_time_for_every_host_to_accept() {
+        for (timeout, seconds) in [("", 30), ("connect_timeout=40", 100)] {
+            let string = format!("host=a.test,b.test user=u sslmode=disable {timeout}");
+            let (config, _) = config_from(&params(&[("connection_string", &string)])).unwrap();
+            let limit = login_deadline(&config) - Instant::now();
+            assert_eq!(limit, Duration::from_secs(seconds));
+        }
+        for timeout in ["0", "9000000000000000000"] {
+            let string = format!("host=a.test user=u sslmode=disable connect_timeout={timeout}");
+            let (config, _) = config_from(&params(&[("connection_string", &string)])).unwrap();
+            assert!(login_deadline(&config) - Instant::now() > Duration::from_secs(86_400));
+        }
     }
 
     #[test]
