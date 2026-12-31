@@ -2317,8 +2317,9 @@ async fn test_postgres_a_query_failing_partway_keeps_its_connection() {
 
 /// Parameters sent with their types are taken as those types: an `int8` compared with an
 /// `int4` column and an unused parameter bound as a typed `NULL`, both of which inferring the
-/// parameters' types refuses. An empty result has an empty schema, and dropping the stream
-/// before its end cancels the query.
+/// parameters' types refuses. Rows of a type the client has not seen yet arrive however many
+/// there are. An empty result has an empty schema, and dropping the stream before its end
+/// cancels the query.
 #[test_log::test(tokio::test)]
 async fn test_postgres_query_typed_arrow() {
     use tokio_postgres::types::Type;
@@ -2356,6 +2357,31 @@ async fn test_postgres_query_typed_arrow() {
         .downcast_ref::<Int32Array>()
         .expect("`k` is int4");
     assert_eq!(keys.values(), &[2, 3]);
+
+    // More than the connection's buffers hold, of an enum this connection has never read.
+    conn.conn
+        .batch_execute(
+            "DO $$ BEGIN CREATE TYPE typed_query_mood AS ENUM ('calm'); \
+             EXCEPTION WHEN duplicate_object THEN NULL; END $$",
+        )
+        .await
+        .expect("the enum should be created");
+    let many: i64 = 1_000;
+    let wide = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let rows = conn
+            .query_typed_arrow(
+                "SELECT 'calm'::typed_query_mood AS mood, repeat('x', 6000) AS filler \
+                 FROM generate_series(1, $1)",
+                &[(&many, Type::INT8)],
+            )
+            .await
+            .expect("a typed query should start");
+        futures::TryStreamExt::try_collect::<Vec<RecordBatch>>(rows).await
+    })
+    .await
+    .expect("rows of an unseen type should arrive")
+    .expect("its rows should be readable");
+    assert_eq!(wide.iter().map(RecordBatch::num_rows).sum::<usize>(), 1_000);
 
     let none: i64 = 10;
     let empty = conn

@@ -694,6 +694,12 @@ impl PostgresConnection {
     /// [`query_arrow`](AsyncDbConnection::query_arrow) without a projected schema: the
     /// batches are typed from the statement's columns, an empty result has an empty
     /// schema, and dropping the stream before its end cancels the query.
+    ///
+    /// The statement is prepared before it runs, which reads the types of its columns that
+    /// the client does not know yet, such as an extension's or an enum's. `query_typed`
+    /// would run it at once and read those types after, on the same connection, behind the
+    /// rows, which nothing reads until it has them: a result larger than the connection
+    /// buffers never arrives.
     pub async fn query_typed_arrow(
         &self,
         sql: &str,
@@ -701,12 +707,16 @@ impl PostgresConnection {
     ) -> Result<SendableRecordBatchStream> {
         ensure!(!self.conn.is_retired(), ConnectionRetiredSnafu);
         let mut guard = QueryGuard(Some(Arc::clone(&self.conn)));
-        let rows = self
-            .conn
-            .query_typed_raw(sql, params.iter().map(|(value, ty)| (*value, ty.clone())))
-            .await
-            .inspect_err(|_| guard.finish())
-            .context(QuerySnafu)?;
+        let types: Vec<Type> = params.iter().map(|(_, ty)| ty.clone()).collect();
+        let rows = async {
+            let statement = self.conn.prepare_typed(sql, &types).await?;
+            self.conn
+                .query_raw(&statement, params.iter().map(|(value, _)| *value))
+                .await
+        }
+        .await
+        .inspect_err(|_| guard.finish())
+        .context(QuerySnafu)?;
         arrow_batches(rows, guard, None).await
     }
 
